@@ -1,28 +1,27 @@
 import os
-import time
-import socket
-import pytest
 import shutil
-from subprocess import Popen, PIPE, TimeoutExpired  # nosec B404
+import socket
+import time
 from pathlib import Path
+from subprocess import PIPE, STDOUT, Popen, TimeoutExpired  # nosec B404
 from uuid import uuid4
+
+import pytest
 
 from ru.hse.client.Client import Client
 
 
-def _wait_port(process, host: str, port: int, timeout_s: float = 10.0) -> None:
+def _wait_for_server(process, log_path, url, timeout_s=15):
     deadline = time.monotonic() + timeout_s
+    marker = f"Server is running on {url}"
     while time.monotonic() < deadline:
+        output = log_path.read_text(errors="replace")
         if process.poll() is not None:
-            raise RuntimeError(
-                f"Java завершилась до запуска сервера, код {process.returncode}"
-            )
-        try:
-            with socket.create_connection((host, port), timeout=0.3):
-                return
-        except OSError:
-            time.sleep(0.1)
-    raise RuntimeError(f"Server did not start on {host}:{port} within {timeout_s}s")
+            raise RuntimeError(f"Java завершилась до запуска сервера.\n{output}")
+        if marker in output:
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"Сервер не запустился за {timeout_s} с.\n{output}")
 
 
 class TestServerClientSystem:
@@ -43,15 +42,23 @@ class TestServerClientSystem:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        with Popen(  # nosec B603
-            [java, "-jar", str(jar_path), str(port)],
-            cwd=tmp_path_factory.mktemp("accounts"),
-            stdin=PIPE,
-            text=True,
-        ) as process:
+        work_dir = tmp_path_factory.mktemp("accounts")
+        log_path = work_dir / "server.log"
+        url = f"http://localhost:{port}"
+        with (
+            log_path.open("w") as log,
+            Popen(  # nosec B603
+                [java, "-jar", str(jar_path), str(port)],
+                cwd=work_dir,
+                stdin=PIPE,
+                stdout=log,
+                stderr=STDOUT,
+                text=True,
+            ) as process,
+        ):
             try:
-                _wait_port(process, "localhost", port, timeout_s=12)
-                yield f"http://localhost:{port}"
+                _wait_for_server(process, log_path, url)
+                yield url
             finally:
                 try:
                     process.communicate("stop\n", timeout=5)
